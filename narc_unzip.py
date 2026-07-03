@@ -28,23 +28,84 @@ import argparse
 import hashlib
 import json
 import os
+import struct
 import sys
 import zipfile
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import narc_erasure as erasure
 
+LOCAL_FILE_HEADER_SIG = b"PK\x03\x04"
+
+
+def _scan_local_headers(raw):
+    """Recover entries straight from local file headers, bypassing the central
+    directory entirely. This is what lets a .narc survive damage to its own
+    zip index (truncation, bytes prepended/inserted, a scrambled EOCD record)
+    -- the same class of corruption the shards themselves are designed to
+    survive, just one layer up. Returns {name: bytes}, skipping any entry
+    whose data fails its own CRC-32 (i.e. that entry is itself corrupted).
+    """
+    entries = {}
+    pos = 0
+    n = len(raw)
+    while True:
+        idx = raw.find(LOCAL_FILE_HEADER_SIG, pos)
+        if idx == -1 or idx + 30 > n:
+            break
+        try:
+            (_ver, _flags, method, _mtime, _mdate, crc32,
+             csize, _usize, name_len, extra_len) = struct.unpack("<HHHHHIIIHH", raw[idx + 4:idx + 30])
+        except struct.error:
+            break
+        name_start = idx + 30
+        data_start = name_start + name_len + extra_len
+        data_end = data_start + csize
+        if data_end > n:
+            pos = idx + 4
+            continue
+        name = raw[name_start:name_start + name_len].decode("utf-8", "replace")
+        raw_data = raw[data_start:data_end]
+        try:
+            content = raw_data if method == 0 else zlib.decompress(raw_data, -15)
+        except Exception:
+            pos = data_end
+            continue
+        if crc32 and (zlib.crc32(content) & 0xFFFFFFFF) != crc32:
+            pos = data_end
+            continue
+        entries[name] = content
+        pos = data_end
+    return entries
+
+
+def _read_container_entries(path):
+    """Read every named entry out of a .narc by scanning local file headers directly.
+
+    Deliberately does NOT use zipfile.ZipFile's own central-directory-based
+    reading here: a .narc's shards are themselves raw slices of an inner zip
+    (see narc_zip.py), so when the outer container's central directory is
+    damaged, both Python's zipfile and the `unzip` CLI fall back to lenient
+    recovery scans that can latch onto a *nested* local header belonging to
+    that inner zip and misreport it as a top-level entry. Scanning ourselves
+    from byte 0 and always skipping a found entry by its own declared size
+    avoids that trap -- nested signatures inside a shard's data are never
+    revisited once the shard itself has been correctly consumed.
+    """
+    with open(path, "rb") as f:
+        raw = f.read()
+    return _scan_local_headers(raw)
+
 
 def is_narc_archive(path):
-    """True if `path` is a zip container with a NARC manifest.json inside."""
-    if not os.path.isfile(path) or not zipfile.is_zipfile(path):
+    """True if `path` contains a NARC manifest.json, even if its zip index is damaged."""
+    if not os.path.isfile(path):
         return False
     try:
-        with zipfile.ZipFile(path) as zf:
-            if "manifest.json" not in zf.namelist():
-                return False
-            manifest = json.loads(zf.read("manifest.json"))
-            return "k" in manifest and "m" in manifest and "shards" in manifest
+        entries = _read_container_entries(path)
+        manifest = json.loads(entries["manifest.json"])
+        return "k" in manifest and "m" in manifest and "shards" in manifest
     except Exception:
         return False
 
@@ -54,36 +115,29 @@ def unpack(archive_path, output=None):
     if not os.path.isfile(archive_path):
         raise FileNotFoundError(f"no such file: {archive_path}")
 
+    entries = _read_container_entries(archive_path)
+    if not zipfile.is_zipfile(archive_path):
+        print(f"note: {archive_path}'s own zip index is damaged; recovered its contents by scanning local headers directly")
+
     try:
-        container = zipfile.ZipFile(archive_path)
-    except zipfile.BadZipFile:
-        raise ValueError(f"{archive_path} is unreadable as a container (its own structure is corrupted)")
+        manifest = json.loads(entries["manifest.json"])
+    except Exception as exc:
+        raise ValueError(f"could not read manifest.json from container: {exc}")
 
-    with container:
-        try:
-            manifest = json.loads(container.read("manifest.json"))
-        except Exception as exc:
-            raise ValueError(f"could not read manifest.json from container: {exc}")
-
-        k, m = manifest["k"], manifest["m"]
-        total = k + m
-        min_intact_percent = manifest.get("min_intact_percent", k / total * 100)
-        names = set(container.namelist())
-        surviving = {}
-        bad = []
-        for entry in manifest["shards"]:
-            if entry["filename"] not in names:
-                bad.append((entry["index"], "missing"))
-                continue
-            try:
-                data = container.read(entry["filename"])
-            except Exception:
-                bad.append((entry["index"], "unreadable in container"))
-                continue
-            if hashlib.sha256(data).hexdigest() != entry["sha256"]:
-                bad.append((entry["index"], "checksum mismatch"))
-                continue
-            surviving[entry["index"]] = data
+    k, m = manifest["k"], manifest["m"]
+    total = k + m
+    min_intact_percent = manifest.get("min_intact_percent", k / total * 100)
+    surviving = {}
+    bad = []
+    for entry in manifest["shards"]:
+        data = entries.get(entry["filename"])
+        if data is None:
+            bad.append((entry["index"], "missing"))
+            continue
+        if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+            bad.append((entry["index"], "checksum mismatch"))
+            continue
+        surviving[entry["index"]] = data
 
     print(f"Archive config: k={k} data, m={m} parity, needs {min_intact_percent:.0f}% of shards intact")
     print(f"Shards intact: {len(surviving)}/{total} (need {k} to fully recover)")
